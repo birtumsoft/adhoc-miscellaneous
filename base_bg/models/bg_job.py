@@ -9,8 +9,9 @@ from datetime import timedelta
 import psycopg2
 from markupsafe import Markup, escape
 from odoo import _, api, fields, models, tools
-from odoo.exceptions import UserError
+from odoo.exceptions import UserError, ValidationError
 from odoo.service.model import PG_CONCURRENCY_EXCEPTIONS_TO_RETRY
+from odoo.tools import SQL
 
 _logger = logging.getLogger(__name__)
 
@@ -26,6 +27,9 @@ MAX_ACQUIRE_RETRIES = 5
 # and resurrect the batch. With a limit configured the sweep uses that instead — past
 # it the worker would have been killed anyway, so the job is genuinely presumed dead.
 ORPHAN_SWEEP_GRACE = 3600
+
+# Finished jobs deleted per batch by the retention cleanup; each batch is committed on its own.
+GC_BATCH_SIZE = 10_000
 
 
 class BgJob(models.Model):
@@ -123,12 +127,23 @@ class BgJob(models.Model):
     next_job_id = fields.Many2one(
         "bg.job",
         readonly=True,
+        # Without it, deleting a job scans the table to clear the self-referencing FK.
+        index="btree_not_null",
         help="Next job in the batch sequence",
     )
     next_retry_at = fields.Datetime(
         readonly=True,
         help="Earliest time this job may be retried after a transient failure.",
     )
+
+    # Partial index for the queue read by _get_next_job and _has_eligible_jobs
+    _queue_idx = models.Index("(priority, create_date, id) WHERE state = 'enqueued'")
+
+    @api.constrains("next_job_id")
+    def _check_next_job_id(self):
+        for job in self.sudo().filtered("next_job_id"):
+            if job.next_job_id.create_uid != job.create_uid:
+                raise ValidationError(_("The next job must belong to the same user"))
 
     @api.depends("start_time", "end_time")
     def _compute_duration(self):
@@ -206,6 +221,7 @@ class BgJob(models.Model):
             return
 
         self.env.cr.commit()  # pylint: disable=invalid-commit
+        result = None
         try:
             context = dict(self.context_json or {})
             context.update({"bg_job": True, "bg_job_id": self.id})
@@ -219,9 +235,7 @@ class BgJob(models.Model):
             # Execute the method and capture the result
             result = getattr(records, self.method)(*args, **kwargs)
             self.finish()
-            if result:
-                self._notify_user(result)
-
+            # Commit before notifying: a failed notification must not roll back the job's work.
             self.env.cr.commit()  # pylint: disable=invalid-commit
             self.env.invalidate_all()
         except Exception as e:
@@ -229,6 +243,10 @@ class BgJob(models.Model):
             self.env.invalidate_all()
             self._handle_job_error(e)
             self.env.cr.commit()  # pylint: disable=invalid-commit
+            return
+
+        if result:
+            self._notify_result(result)
 
     def enqueue(self, retry: bool = False):
         """Mark the job as enqueued, clearing any pending backoff gate."""
@@ -350,7 +368,10 @@ class BgJob(models.Model):
 
         :return: True if re-enqueued, False if failed permanently (overrides use this).
         """
-        error_msg = str(error)
+        error_msg = self._get_error_message(error)
+        # Business errors carry their own explanation; anything else needs its traceback
+        # in the server log, or a failure such as a MemoryError leaves no trace at all.
+        exc_info = error if isinstance(error, Exception) and not isinstance(error, UserError) else None
         self.retry_count += 1
         if self._is_transient_error(error):
             self.transient_retry_count += 1
@@ -380,6 +401,7 @@ class BgJob(models.Model):
                 self.name,
                 self.transient_retry_count,
                 error_msg,
+                exc_info=exc_info,
             )
             return self._give_up(error_msg)
 
@@ -387,9 +409,11 @@ class BgJob(models.Model):
         non_transient_attempts = self.retry_count - self.transient_retry_count
         if non_transient_attempts < self.max_retries:
             self.enqueue()
-            _logger.warning("Job %s failed, scheduling retry #%d: %s", self.name, self.retry_count, error_msg)
+            _logger.warning(
+                "Job %s failed, scheduling retry #%d: %s", self.name, self.retry_count, error_msg, exc_info=exc_info
+            )
             return True
-        _logger.error("Job %s failed permanently: %s", self.name, error_msg)
+        _logger.error("Job %s failed permanently: %s", self.name, error_msg, exc_info=exc_info)
         return self._give_up(error_msg)
 
     def _give_up(self, error_msg: str) -> bool:
@@ -397,6 +421,20 @@ class BgJob(models.Model):
         self.fail(error_msg)
         self._get_next_jobs().cancel(message=_("Previous job in batch failed"))
         return False
+
+    @api.model
+    def _get_error_message(self, error: Exception | str) -> str:
+        """
+        Text stored on the job and sent to the user when it fails.
+
+        ``str(error)``, falling back to the exception type when it is empty: a ``MemoryError``
+        has no message, and used to leave the job with a blank error and a "Job X failed:"
+        notification. A non-empty message is kept as is because overrides compare it with
+        ``str(error)`` (``saas_provider_upgrade`` does, to avoid posting an error twice).
+        """
+        if not isinstance(error, BaseException):
+            return error
+        return str(error) or type(error).__name__
 
     @api.model
     def _is_transient_error(self, error: Exception | str) -> bool:
@@ -458,6 +496,62 @@ class BgJob(models.Model):
             )
         )
 
+    @api.autovacuum
+    def _gc_finished_jobs(self, limit: int = GC_BATCH_SIZE) -> tuple[int, bool]:
+        """
+        Delete up to ``limit`` finished jobs past their retention period, without committing.
+
+        ``done`` and ``canceled`` jobs are kept ``base_bg.done_retention_days`` days
+        (default 30), ``failed`` ones ``base_bg.failed_retention_days`` days (default 90).
+        A value of 0 or less keeps them forever. Jobs still in the queue are never deleted.
+
+        The autovacuum runner commits after each call and calls again while the
+        second value is true, so a large backlog advances batch by batch.
+
+        :return: number of deleted jobs, and whether more may remain
+        """
+        done_days = self._get_int_param("base_bg.done_retention_days", 30)
+        failed_days = self._get_int_param("base_bg.failed_retention_days", 90)
+        now = fields.Datetime.now()
+        conditions = [
+            SQL(
+                "(state = %s AND COALESCE(%s, write_date) < %s)",
+                state,
+                SQL.identifier(date_field),
+                now - timedelta(days=days),
+            )
+            for state, date_field, days in (
+                ("done", "end_time", done_days),
+                ("canceled", "cancel_time", done_days),
+                ("failed", "end_time", failed_days),
+            )
+            if days > 0
+        ]
+        if not conditions:
+            return 0, False
+
+        self.flush_model()
+        self.env.cr.execute(
+            SQL(
+                """
+                DELETE FROM bg_job
+                WHERE id IN (
+                    SELECT id FROM bg_job
+                    WHERE %s
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                )
+                """,
+                SQL(" OR ").join(conditions),
+                limit,
+            )
+        )
+        deleted = self.env.cr.rowcount
+        if deleted:
+            self.invalidate_model()
+            _logger.info("Deleted %d finished background jobs past their retention period.", deleted)
+        return deleted, deleted == limit
+
     def _notify_user(self, result: str):
         """
         Notify user about job status
@@ -478,6 +572,21 @@ class BgJob(models.Model):
             message_type="comment",
             subtype_xmlid="mail.mt_comment",
         )
+
+    def _notify_result(self, result: str):
+        """
+        Notify the result of a job that is already done and committed.
+
+        The notification is best effort: an error here (typically a serialization
+        failure on ``discuss_channel_member``) is logged and dropped, so the job is
+        neither failed nor run again.
+        """
+        try:
+            with self.env.cr.savepoint():
+                self._notify_user(result)
+        except Exception:
+            _logger.warning("Job %s is done but its user notification failed", self.name, exc_info=True)
+        self.env.cr.commit()  # pylint: disable=invalid-commit
 
     def _get_next_jobs(self) -> "BgJob":
         """

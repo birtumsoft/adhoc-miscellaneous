@@ -168,11 +168,6 @@ class AccountStatementImport(models.TransientModel):
                 mapping=mapping.name,
                 column=missing_column.group(1),
             )
-        misread_date = re.search(r"time data '(.+?)' does not match format", message)
-        if misread_date and mapping._reads_its_own_header() and mapping._names_a_column(misread_date.group(1)):
-            # the date that cannot be read is the header of its own column, so
-            # the mapping is reading the header row as if it were a transaction
-            return mapping._header_row_zero_warning()
         if "does not match format" in message:
             return self.env._(
                 "The mapping '%(mapping)s' reads the dates with the format "
@@ -319,22 +314,37 @@ class AccountStatementImport(models.TransientModel):
             "params": params,
         }
 
-    # The statement PDF
+    # The statement creation
 
     def _complete_stmts_vals(self, stmts_vals, journal, account_number):
-        """Ask for the statements to be created without rendering their PDF.
+        """Create the statements the way the Enterprise import does.
 
-        With Enterprise installed, creating a bank statement renders its PDF
-        synchronously (`account_accountant` hooks `create` unless the context
-        says otherwise). On a statement of a few hundred lines that render is
-        what makes the import time out, and the attachment is of no use to
-        somebody who is importing the file they already have. Odoo itself skips
-        it the same way when importing (`l10n_be_codabox`, `l10n_be_codaclean`).
+        Two context keys, both read by `account_accountant` on `create` and
+        harmless without it:
+
+        - `skip_pdf_attachment_generation`: creating a bank statement renders
+          its PDF synchronously. On a statement of a few hundred lines that
+          render is what makes the import time out, and the attachment is of no
+          use to somebody who is importing the file they already have. Odoo
+          itself skips it the same way when importing (`l10n_be_codabox`,
+          `l10n_be_codaclean`).
+        - `auto_statement_processing`: runs on the new lines the whole
+          automatic reconciliation of the cron, as `account_bank_statement_import`
+          does: not just the reconciliation models, but also matching open
+          invoices and payments of the partner by amount. It follows the company
+          setting `statement_import_auto_reconcile`, and it is always written,
+          False included, because the bank matching action of `account_accountant`
+          puts it at True in the context an import opened from there inherits.
 
         `creation_context` is the seam the base module exposes for this: it
         pops it off the values and passes it to the create of the statement.
         """
         stmts_vals = super()._complete_stmts_vals(stmts_vals, journal, account_number)
+        creation_context = {
+            "skip_pdf_attachment_generation": True,
+            # read from the root, the company the settings write it on
+            "auto_statement_processing": journal.company_id.root_id.statement_import_auto_reconcile,
+        }
         for st_vals in stmts_vals:
-            st_vals.setdefault("creation_context", {})["skip_pdf_attachment_generation"] = True
+            st_vals.setdefault("creation_context", {}).update(creation_context)
         return stmts_vals

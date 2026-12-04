@@ -11,8 +11,8 @@ from markupsafe import Markup
 from odoo import fields, tools
 from odoo.addons.base_bg.models.base_bg import BaseBg
 from odoo.addons.base_bg.models.bg_job import MAX_ACQUIRE_RETRIES, ORPHAN_SWEEP_GRACE
-from odoo.exceptions import UserError
-from odoo.tests.common import TransactionCase
+from odoo.exceptions import AccessError, UserError, ValidationError
+from odoo.tests.common import TransactionCase, new_test_user
 
 
 class TestBgJob(TransactionCase):
@@ -488,13 +488,16 @@ class TestBgJob(TransactionCase):
         self.assertEqual(job.priority, 3)
 
     def test_bg_enqueue_filters_unserializable_context_entries(self):
-        """Only JSON-safe context keys should be stored in bg.job."""
+        """Only JSON-safe context keys that do not belong to the enqueuing cron run are stored."""
         job_name = f"Context Test Job {uuid4().hex}"
         partners = self.env["res.partner"].create([{"name": "Test Partner"}])
         with patch.object(BaseBg, "_trigger_crons"):
             self.env["base.bg"].with_context(
                 serializable_flag="ok",
                 unserializable_env=self.env,
+                ir_cron_progress_id=1,
+                cron_id=1,
+                cron_end_time=1.0,
             ).bg_enqueue_records(partners, "dummy_context_method", name=job_name)
 
         job = self._job_by_name(job_name)
@@ -1015,3 +1018,124 @@ class TestBgJob(TransactionCase):
         ), patch.object(type(self.env), "invalidate_all") as mock_inv_err:
             err_job.run()
         mock_inv_err.assert_called()
+
+    def test_indexes_exist(self):
+        """The queue index and the self-referencing FK index are created with the table."""
+        self.assertTrue(tools.sql.index_exists(self.env.cr, "bg_job_queue_idx"))
+        self.assertTrue(tools.sql.index_exists(self.env.cr, "bg_job__next_job_id_index"))
+
+    def _create_finished_job(self, state, days_ago, **vals):
+        """Helper to build a finished job whose relevant timestamp is ``days_ago`` days old."""
+        when = fields.Datetime.now() - timedelta(days=days_ago)
+        date_field = "cancel_time" if state == "canceled" else "end_time"
+        return self._create_job(state=state, **{date_field: when}, **vals)
+
+    def test_gc_finished_jobs_respects_retention(self):
+        """Old done/canceled/failed jobs go away; recent and queued ones stay."""
+        old_done = self._create_finished_job("done", 31)
+        old_canceled = self._create_finished_job("canceled", 31)
+        old_failed = self._create_finished_job("failed", 91)
+        recent_done = self._create_finished_job("done", 29)
+        recent_failed = self._create_finished_job("failed", 31)
+        old_date = fields.Datetime.now() - timedelta(days=365)
+        queued = self._create_job(state="enqueued", end_time=old_date)
+        waiting = self._create_job(state="waiting", end_time=old_date)
+        running = self._create_job(state="running", end_time=old_date)
+
+        deleted, remaining = self.BgJob._gc_finished_jobs()
+
+        self.assertGreaterEqual(deleted, 3)
+        self.assertFalse(remaining)
+        self.assertFalse((old_done | old_canceled | old_failed).exists())
+        kept = recent_done | recent_failed | queued | waiting | running
+        self.assertEqual(kept.exists(), kept)
+
+    def test_gc_finished_jobs_disabled_by_zero_retention(self):
+        """A retention of 0 days keeps finished jobs forever."""
+        self._set_param("base_bg.done_retention_days", "0")
+        self._set_param("base_bg.failed_retention_days", "0")
+        old_done = self._create_finished_job("done", 400)
+        old_failed = self._create_finished_job("failed", 400)
+
+        self.assertEqual(self.BgJob._gc_finished_jobs(), (0, False))
+        self.assertEqual((old_done | old_failed).exists(), old_done | old_failed)
+
+    def test_gc_finished_jobs_batch_limit(self):
+        """Each batch deletes at most ``limit`` jobs, so the caller can commit in between."""
+        jobs = self._create_finished_job("done", 400) | self._create_finished_job("done", 400)
+
+        more = True
+        while more:
+            deleted, more = self.BgJob._gc_finished_jobs(limit=1)
+            self.assertLessEqual(deleted, 1)
+        self.assertFalse(jobs.exists())
+
+    def test_run_notification_failure_keeps_job_done(self):
+        """A failed notification must not roll back nor retry a job that already finished."""
+        partner = self.env["res.partner"].create({"name": "Notify Failure Partner"})
+        job = self._create_job(
+            name="Notify Failure Job",
+            state="running",
+            method="write",
+            args_json=[{"function": "written by the job"}],
+            kwargs_json={"_record_ids": [partner.id]},
+        )
+
+        with (
+            patch.object(
+                type(job),
+                "_notify_user",
+                side_effect=psycopg2.errors.SerializationFailure("concurrent update"),
+            ) as mock_notify,
+            patch.object(self.env.cr, "commit"),
+            self.assertLogs("odoo.addons.base_bg.models.bg_job", level="WARNING") as logs,
+        ):
+            job.run()
+
+        mock_notify.assert_called_once()
+        self.assertEqual(job.state, "done")
+        self.assertEqual(job.retry_count, 0)
+        self.assertEqual(partner.function, "written by the job")
+        self.assertIn("notification failed", logs.output[0])
+
+    def test_failed_job_keeps_the_type_of_an_exception_without_message(self):
+        """An exception whose str() is empty (MemoryError) must not leave a blank error behind."""
+        job = self._create_job(name="Out Of Memory", state="running", max_retries=1)
+        with patch("odoo.addons.base_bg.models.bg_job._logger.error") as log_error:
+            requeued = job._handle_job_error(MemoryError())
+
+        self.assertFalse(requeued)
+        job.invalidate_recordset()
+        self.assertEqual(job.state, "failed")
+        self.assertEqual(job.error_message, "MemoryError")
+        self.assertIsInstance(log_error.call_args.kwargs["exc_info"], MemoryError)
+
+    def test_failed_job_error_message_keeps_non_empty_messages(self):
+        """A non-empty message and a plain string are stored as they come."""
+        self.assertEqual(self.BgJob._get_error_message(KeyError("date")), "'date'")
+        self.assertEqual(self.BgJob._get_error_message(UserError("Select a company")), "Select a company")
+        self.assertEqual(self.BgJob._get_error_message("Job timed out"), "Job timed out")
+
+    def test_retry_of_business_error_logs_no_traceback(self):
+        """A UserError is expected: its retry is logged without a traceback."""
+        job = self._create_job(name="Business Error", state="running", max_retries=2)
+        with patch("odoo.addons.base_bg.models.bg_job._logger.warning") as log_warning:
+            job._handle_job_error(UserError("Select a company"))
+
+        self.assertIsNone(log_warning.call_args.kwargs["exc_info"])
+
+    def test_internal_user_cannot_touch_other_users_jobs(self):
+        """An internal user only sees and changes the jobs they created."""
+        user = new_test_user(self.env, login="bg_job_internal", groups="base.group_user")
+        admin_job = self._create_job(name="Admin Job")
+        own_job = self.BgJob.with_user(user).create(
+            {"name": "Own Job", "model": "res.partner", "method": "exists", "batch_key": str(uuid4())}
+        )
+
+        self.assertEqual(self.BgJob.with_user(user).search([("id", "in", (admin_job | own_job).ids)]), own_job)
+        with self.assertRaises(AccessError):
+            admin_job.with_user(user).write({"method": "unlink"})
+        with self.assertRaises(AccessError):
+            admin_job.with_user(user).finish()
+        with self.assertRaises(ValidationError):
+            own_job.with_user(user).next_job_id = admin_job
